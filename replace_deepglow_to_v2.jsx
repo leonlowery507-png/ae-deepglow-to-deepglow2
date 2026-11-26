@@ -990,6 +990,8 @@
                   for (var oi = 0; oi < sortedIndices.length; oi++) {
                     var effIdx = sortedIndices[oi];
                     try {
+                      parade = task.layer.property("ADBE Effect Parade");
+                      if (!parade) throw new Error("无法访问图层效果组");
                       var oldEff = parade.property(effIdx);
                       if (!oldEff) throw new Error("旧效果索引失效 (#" + effIdx + ")");
 
@@ -1012,7 +1014,8 @@
                       var snap = readEffectSnapshotFast(oldEff, plan);
 
                       added.moveTo(effIdx);
-                      var newEff = parade.property(effIdx);
+                      parade = task.layer.property("ADBE Effect Parade");
+                      var newEff = parade ? parade.property(effIdx) : null;
                       if (!newEff) throw new Error("无法获取移动后的新效果 #" + effIdx);
 
                       try { newEff.name = TARGET_EFFECT_NAME; } catch (eNm) {}
@@ -1049,8 +1052,18 @@
                         }
                       }
 
-                      // 全部参数落位后再启用新效果
-                      try { newEff.enabled = snap.enabled; } catch (eEn) {}
+                      // remove() 会使同组缓存引用失效，必须重新获取后再恢复 enabled 状态并回读校验
+                      var liveParade = task.layer.property("ADBE Effect Parade");
+                      var finalEff = liveParade ? liveParade.property(effIdx) : null;
+                      if (!finalEff) {
+                        throw new Error("移除旧效果后无法重新定位新效果 #" + effIdx);
+                      }
+                      finalEff.enabled = snap.enabled;
+                      if (!!finalEff.enabled !== !!snap.enabled) {
+                        if (stats.errors.length < 10) {
+                          stats.errors.push("[" + task.compName + " > " + task.layerName + " > #" + effIdx + "] enabled 恢复后回读不一致：期望 " + snap.enabled + "，实际 " + finalEff.enabled);
+                        }
+                      }
                       stats.replaced++;
                     } catch (eSingle) {
                       stats.failed++;
@@ -1062,6 +1075,7 @@
                 }
 
                 // 1B. 若本图层已有需改名的 DG2（或刚替换过），仅扫描本层效果栈统一改名并回读校验
+                parade = task.layer.property("ADBE Effect Parade");
                 if ((task.hasDg2NeedRename || task.oldIndices.length > 0) && parade) {
                   var liveCount = parade.numProperties;
                   for (var fi = 1; fi <= liveCount; fi++) {
