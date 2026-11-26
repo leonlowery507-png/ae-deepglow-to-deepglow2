@@ -73,8 +73,6 @@
     "混合模式": "blend_mode",
     "合成模式": "blend_mode",
     "glowonly": "glow_only",
-    "view": "glow_only",
-    "output": "glow_only",
     "仅辉光": "glow_only",
     "input": "input_mode",
     "inputmode": "input_mode",
@@ -175,6 +173,7 @@
   }
 
   function isDeepGlow2Match(displayName, matchName) {
+    if (matchName === "PEDG") return false;
     if (matchName === "PEDG2") return true;
     var combined = ((displayName || "") + " " + (matchName || "")).toLowerCase();
     if (combined.indexOf("deep") === -1 || combined.indexOf("glow") === -1) {
@@ -432,6 +431,16 @@
   // --------------------------------------------------------------------------
   // 3. 模板元数据缓存、源效果映射缓存与默认值 Diff 迁移引擎
   // --------------------------------------------------------------------------
+  function isUnsupportedOrLinkPropType(pvt) {
+    if (typeof PropertyValueType === "undefined") return false;
+    return (
+      pvt === PropertyValueType.NO_VALUE ||
+      pvt === PropertyValueType.CUSTOM_VALUE ||
+      pvt === PropertyValueType.LAYER_INDEX ||
+      pvt === PropertyValueType.MASK_INDEX
+    );
+  }
+
   function buildTargetTemplate(newEff) {
     var exactMap = {};
     var aliasMap = {};
@@ -444,9 +453,7 @@
 
       var pvt = null;
       try { pvt = p.propertyValueType; } catch (e) { continue; }
-      if (typeof PropertyValueType !== "undefined") {
-        if (pvt === PropertyValueType.NO_VALUE || pvt === PropertyValueType.CUSTOM_VALUE) continue;
-      }
+      if (isUnsupportedOrLinkPropType(pvt)) continue;
 
       var pName = p.name ? String(p.name) : "";
       var norm = normalizeParamName(pName);
@@ -567,9 +574,7 @@
 
       var pvt = null;
       try { pvt = p.propertyValueType; } catch (e) { continue; }
-      if (typeof PropertyValueType !== "undefined") {
-        if (pvt === PropertyValueType.NO_VALUE || pvt === PropertyValueType.CUSTOM_VALUE) continue;
-      }
+      if (isUnsupportedOrLinkPropType(pvt)) continue;
 
       var pName = p.name ? String(p.name) : "";
       var norm = normalizeParamName(pName);
@@ -680,6 +685,116 @@
     };
   }
 
+  function readEffectRawSnapshot(oldEff) {
+    var pCount = oldEff.numProperties;
+    var snap = {
+      name: oldEff.name ? String(oldEff.name) : "Deep Glow",
+      matchName: oldEff.matchName ? String(oldEff.matchName) : "",
+      propCount: pCount,
+      enabled: !!oldEff.enabled,
+      effectOpacity: null,
+      rawItems: []
+    };
+
+    try {
+      var opProp = oldEff.property("ADBE Effect Opacity");
+      if (opProp && opProp.propertyType === PropertyType.PROPERTY) {
+        var opKeys = opProp.numKeys || 0;
+        var opExpr = !!(opProp.expressionEnabled && opProp.expression);
+        var opVal = opProp.value;
+        if (opKeys > 0 || opExpr || (typeof opVal === "number" && Math.abs(opVal - 100) > 0.01)) {
+          snap.effectOpacity = captureSinglePropFast(opProp, opProp.propertyValueType, "ADBE Effect Opacity");
+        }
+      }
+    } catch (eOp) {}
+
+    for (var i = 1; i <= pCount; i++) {
+      var p = oldEff.property(i);
+      if (!p || p.propertyType !== PropertyType.PROPERTY) continue;
+      if (p.matchName === "ADBE Effect Opacity") continue;
+
+      var pvt = null;
+      try { pvt = p.propertyValueType; } catch (e) { continue; }
+      if (isUnsupportedOrLinkPropType(pvt)) continue;
+
+      var pName = p.name ? String(p.name) : "";
+      var norm = normalizeParamName(pName);
+      if (isIgnoredParamNorm(norm)) continue;
+
+      var captured = captureSinglePropFast(p, pvt, pName);
+      if (captured) {
+        snap.rawItems.push({
+          oldIdx: i,
+          name: pName,
+          normKey: norm,
+          aliasKey: getAliasKey(norm),
+          oldPvt: pvt,
+          src: captured
+        });
+      }
+    }
+
+    return snap;
+  }
+
+  function buildPlanFromRawSnapshot(rawSnap, targetTemplate, planCache) {
+    var cacheKey = rawSnap.matchName + "#" + rawSnap.propCount;
+    var mappings = [];
+    var skippedNames = [];
+    var usedTargetIndices = {};
+    var items = [];
+
+    for (var i = 0; i < rawSnap.rawItems.length; i++) {
+      var raw = rawSnap.rawItems[i];
+      var matchEntry = null;
+      if (raw.normKey && targetTemplate.exactMap[raw.normKey]) {
+        matchEntry = targetTemplate.exactMap[raw.normKey];
+      } else if (raw.aliasKey && targetTemplate.aliasMap[raw.aliasKey]) {
+        matchEntry = targetTemplate.aliasMap[raw.aliasKey];
+      }
+
+      if (!matchEntry || usedTargetIndices[matchEntry.propIndex]) {
+        skippedNames.push(raw.name);
+        continue;
+      }
+      if (!isTypeCompatible(raw.oldPvt, matchEntry.propertyValueType)) {
+        skippedNames.push(raw.name + " (类型不兼容)");
+        continue;
+      }
+
+      usedTargetIndices[matchEntry.propIndex] = true;
+      mappings.push({
+        oldIdx: raw.oldIdx,
+        name: raw.name,
+        oldPvt: raw.oldPvt,
+        dstMeta: matchEntry
+      });
+      items.push({
+        src: raw.src,
+        dstMeta: matchEntry
+      });
+    }
+
+    var plan = {
+      mappings: mappings,
+      skippedNames: skippedNames
+    };
+    if (!planCache[cacheKey]) {
+      planCache[cacheKey] = plan;
+    }
+
+    return {
+      plan: plan,
+      snap: {
+        name: rawSnap.name,
+        matchName: rawSnap.matchName,
+        enabled: rawSnap.enabled,
+        effectOpacity: rawSnap.effectOpacity,
+        items: items
+      }
+    };
+  }
+
   function readEffectSnapshotFast(oldEff, plan) {
     var snap = {
       name: oldEff.name ? String(oldEff.name) : "Deep Glow",
@@ -724,40 +839,24 @@
 
     if (src.keys.length > 0) {
       if (dstMeta.canVaryOverTime) {
-        var timesArr = [];
-        var valsArr = [];
         for (var k = 0; k < src.keys.length; k++) {
           var kObj = src.keys[k];
-          timesArr.push(kObj.time);
-          valsArr.push(adjustValueDimensionsWithMeta(kObj.value, dstMeta));
-        }
-
-        var bulkOk = false;
-        try {
-          if (typeof targetProp.setValuesAtTimes === "function") {
-            targetProp.setValuesAtTimes(timesArr, valsArr);
-            bulkOk = true;
-            stats.migratedKeyframes += timesArr.length;
-            written = true;
-          }
-        } catch (eBulk) {
-          bulkOk = false;
-        }
-
-        if (!bulkOk) {
-          for (var kb = 0; kb < timesArr.length; kb++) {
-            targetProp.setValueAtTime(timesArr[kb], valsArr[kb]);
-            stats.migratedKeyframes++;
-            written = true;
-          }
+          var adjVal = adjustValueDimensionsWithMeta(kObj.value, dstMeta);
+          targetProp.setValueAtTime(kObj.time, adjVal);
+          stats.migratedKeyframes++;
+          written = true;
         }
 
         var actualKeys = 0;
         try { actualKeys = targetProp.numKeys || 0; } catch (eN) {}
         for (var ki = 1; ki <= actualKeys && ki <= src.keys.length; ki++) {
           var ks = src.keys[ki - 1];
-          try {
-            if (ks.inEase && ks.inEase.length > 0 && ks.outEase && ks.outEase.length > 0) {
+          var hasBezier = (typeof KeyframeInterpolationType !== "undefined")
+            ? (ks.inType === KeyframeInterpolationType.BEZIER || ks.outType === KeyframeInterpolationType.BEZIER)
+            : true;
+
+          if (hasBezier && ks.inEase && ks.inEase.length > 0 && ks.outEase && ks.outEase.length > 0) {
+            try {
               var curInLen = targetProp.keyInTemporalEase(ki).length;
               var curOutLen = targetProp.keyOutTemporalEase(ki).length;
               targetProp.setTemporalEaseAtKey(
@@ -765,18 +864,24 @@
                 fitEaseArray(ks.inEase, curInLen),
                 fitEaseArray(ks.outEase, curOutLen)
               );
-            }
-          } catch (eEase) {}
-          try {
-            if (ks.inType !== null && ks.outType !== null) {
-              targetProp.setInterpolationTypeAtKey(ki, ks.inType, ks.outType);
-            }
-          } catch (eInterp) {}
-          try {
-            if (src.isSpatial && dstMeta.isSpatial && ks.inSpatialTangent && ks.outSpatialTangent) {
+            } catch (eEase) {}
+          }
+
+          if (ks.inType !== null && ks.outType !== null) {
+            try {
+              var curInType = targetProp.keyInInterpolationType(ki);
+              var curOutType = targetProp.keyOutInterpolationType(ki);
+              if (curInType !== ks.inType || curOutType !== ks.outType) {
+                targetProp.setInterpolationTypeAtKey(ki, ks.inType, ks.outType);
+              }
+            } catch (eInterp) {}
+          }
+
+          if (src.isSpatial && dstMeta.isSpatial && ks.inSpatialTangent && ks.outSpatialTangent) {
+            try {
               targetProp.setSpatialTangentsAtKey(ki, ks.inSpatialTangent, ks.outSpatialTangent);
-            }
-          } catch (eSpat) {}
+            } catch (eSpat) {}
+          }
         }
       } else {
         var fallbackVal = adjustValueDimensionsWithMeta(src.keys[0].value, dstMeta);
@@ -994,33 +1099,65 @@
                       if (!parade) throw new Error("无法访问图层效果组");
                       var oldEff = parade.property(effIdx);
                       if (!oldEff) throw new Error("旧效果索引失效 (#" + effIdx + ")");
+                      if (!parade.canAddProperty(dg2Mn)) {
+                        throw new Error("当前图层无法添加 Deep Glow 2");
+                      }
 
-                      // 新建并立刻关闭眼睛抑制写入期 GPU 脏标记
-                      var added = parade.addProperty(dg2Mn);
+                      // 1. 先纯只读抓取旧效果快照（此时未发生任何结构变更）
+                      var rawSnap = null;
+                      var snap = null;
+                      if (!targetTemplate) {
+                        rawSnap = readEffectRawSnapshot(oldEff);
+                      } else {
+                        var plan = getOrBuildSourcePlan(oldEff, targetTemplate, planCache);
+                        for (var sk = 0; sk < plan.skippedNames.length; sk++) {
+                          addSkippedParam(plan.skippedNames[sk]);
+                        }
+                        snap = readEffectSnapshotFast(oldEff, plan);
+                      }
+
+                      // 2. 先删旧（或关旧），再建新，彻底解耦 remove() 与 moveTo() 的撤销引用冲突
+                      if (keepOld) {
+                        if (oldEff.enabled) {
+                          try { oldEff.enabled = false; } catch (eDisOld) {}
+                        }
+                      } else {
+                        oldEff.remove();
+                      }
+
+                      parade = task.layer.property("ADBE Effect Parade");
+                      var added = parade ? parade.addProperty(dg2Mn) : null;
                       if (!added) throw new Error("addProperty 返回空");
-                      try { added.enabled = false; } catch (ePreDis) {}
 
                       if (!targetTemplate) {
                         targetTemplate = buildTargetTemplate(added);
                         opacityMeta = buildOpacityMeta(added);
+                        var built = buildPlanFromRawSnapshot(rawSnap, targetTemplate, planCache);
+                        for (var sk0 = 0; sk0 < built.plan.skippedNames.length; sk0++) {
+                          addSkippedParam(built.plan.skippedNames[sk0]);
+                        }
+                        snap = built.snap;
                       }
 
-                      // 重新获取 oldEff（处于 effIdx <= 移位前原长，不受末尾追加影响）
-                      oldEff = parade.property(effIdx);
-                      var plan = getOrBuildSourcePlan(oldEff, targetTemplate, planCache);
-                      for (var sk = 0; sk < plan.skippedNames.length; sk++) {
-                        addSkippedParam(plan.skippedNames[sk]);
+                      // 3. 仅当新效果不在目标索引时才 moveTo，栈尾效果零移位
+                      if (added.propertyIndex !== effIdx) {
+                        added.moveTo(effIdx);
                       }
-                      var snap = readEffectSnapshotFast(oldEff, plan);
 
-                      added.moveTo(effIdx);
                       parade = task.layer.property("ADBE Effect Parade");
                       var newEff = parade ? parade.property(effIdx) : null;
-                      if (!newEff) throw new Error("无法获取移动后的新效果 #" + effIdx);
+                      if (!newEff) throw new Error("无法获取新效果 #" + effIdx);
 
-                      try { newEff.name = TARGET_EFFECT_NAME; } catch (eNm) {}
+                      // 4. 仅在必要时设置名称与 enabled（消除冗余 Undo 记录与小眼睛误关）
+                      var curEffName = newEff.name ? String(newEff.name) : "";
+                      if (curEffName !== TARGET_EFFECT_NAME) {
+                        try { newEff.name = TARGET_EFFECT_NAME; } catch (eNm) {}
+                      }
+                      if (!snap.enabled && newEff.enabled) {
+                        newEff.enabled = false;
+                      }
 
-                      // 仅写入差异静态值、关键帧与表达式
+                      // 5. 仅写入差异静态值、关键帧与表达式
                       for (var si = 0; si < snap.items.length; si++) {
                         var pair = snap.items[si];
                         var dstMeta = pair.dstMeta;
@@ -1043,27 +1180,6 @@
                         } catch (eOpW) {}
                       }
 
-                      var oldAfterMove = parade.property(effIdx + 1);
-                      if (oldAfterMove && oldAfterMove.matchName === snap.matchName) {
-                        if (keepOld) {
-                          try { oldAfterMove.enabled = false; } catch (eDisOld) {}
-                        } else {
-                          oldAfterMove.remove();
-                        }
-                      }
-
-                      // remove() 会使同组缓存引用失效，必须重新获取后再恢复 enabled 状态并回读校验
-                      var liveParade = task.layer.property("ADBE Effect Parade");
-                      var finalEff = liveParade ? liveParade.property(effIdx) : null;
-                      if (!finalEff) {
-                        throw new Error("移除旧效果后无法重新定位新效果 #" + effIdx);
-                      }
-                      finalEff.enabled = snap.enabled;
-                      if (!!finalEff.enabled !== !!snap.enabled) {
-                        if (stats.errors.length < 10) {
-                          stats.errors.push("[" + task.compName + " > " + task.layerName + " > #" + effIdx + "] enabled 恢复后回读不一致：期望 " + snap.enabled + "，实际 " + finalEff.enabled);
-                        }
-                      }
                       stats.replaced++;
                     } catch (eSingle) {
                       stats.failed++;
